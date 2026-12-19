@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "adv360": { "command": "./target/release/adv360", "args": ["mcp"] }
+  }
+}
