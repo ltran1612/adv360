@@ -12,7 +12,7 @@ One binary, two front ends over the same engine:
 
 There is no USB protocol to speak. The keyboard stores its configuration as
 plain text files on a small FAT volume, the **v-Drive**, which it exposes as a
-USB drive only while you toggle it on with a SmartSet shortcut:
+USB drive only while you toggle it on with SmartSet + Hotkey 3 (the inner-column key left of Y):
 
 ```
 layouts/layout1.txt … layout9.txt     the nine profiles (five layers each)

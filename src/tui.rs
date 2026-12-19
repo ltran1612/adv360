@@ -656,7 +656,7 @@ EDIT      Enter or r             remap the key: type to search, Enter to choose
 SYNC      L                      pull: keyboard → workspace
           P                      push: workspace → keyboard (backup, write, verify, unmount)
           Both wait for the v-Drive, so start them first, then connect the
-          v-Drive on the keyboard (SmartSet + its v-Drive key). The keyboard
+          v-Drive on the keyboard (SmartSet + Hotkey 3, the key left of Y). The keyboard
           cannot type while the v-Drive is connected; disconnecting it applies
           the pushed files.
 

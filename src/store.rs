@@ -402,8 +402,8 @@ pub fn unmount(drive: &Path) -> Result<String> {
     Ok(format!("unmounted {dev}"))
 }
 
-pub const APPLY_HINT: &str = "Now disconnect the v-Drive from the keyboard (the same SmartSet shortcut that connected it) — the keyboard re-reads its files when the v-Drive closes.";
-pub const CONNECT_HINT: &str = "Connect the v-Drive from the keyboard: hold the SmartSet key (gear, top-inner key of the right module) and tap the v-Drive key (F1 position / Hotkey 3, depending on firmware). The keyboard stops typing while the v-Drive is connected.";
+pub const APPLY_HINT: &str = "Now close the v-Drive: SmartSet + Hotkey 3 again (LEDs flash twice). The keyboard loads the files when it closes. Profile 0 (the factory profile) is not programmable: press SmartSet + 1 to switch to profile 1.";
+pub const CONNECT_HINT: &str = "Open the v-Drive on the keyboard: hold the SmartSet key (gear, top inner key of the right module) and tap Hotkey 3 (the inner-column key just left of Y). The indicator LEDs flash 4 times, then blink blue while it is open.";
 
 #[cfg(test)]
 mod tests {
