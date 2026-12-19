@@ -170,8 +170,9 @@ impl App {
         let r = match op {
             Sync::Pull => self.store.pull(d).map(|m| format!("{m}\n\nYou can disconnect the v-Drive now.")),
             Sync::Push => self.store.push(d).map(|m| {
+                let hint = store::apply_hint(d);
                 let u = store::unmount(d).unwrap_or_else(|e| format!("not unmounted ({e}); data is synced"));
-                format!("{m}\n{u}\n\n{}", store::APPLY_HINT)
+                format!("{m}\n{u}\n\n{hint}")
             }),
         };
         if op == Sync::Pull && r.is_ok() {

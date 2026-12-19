@@ -402,7 +402,16 @@ pub fn unmount(drive: &Path) -> Result<String> {
     Ok(format!("unmounted {dev}"))
 }
 
-pub const APPLY_HINT: &str = "Now close the v-Drive: SmartSet + Hotkey 3 again (LEDs flash twice). The keyboard loads the files when it closes. Profile 0 (the factory profile) is not programmable: press SmartSet + 1 to switch to profile 1.";
+/// What to do after a push. Reads the profile the keyboard will load from
+/// the v-Drive itself, so call it before unmounting.
+pub fn apply_hint(drive: &Path) -> String {
+    let profile = parse_settings(&fs::read_to_string(drive.join(SETTINGS_REL)).unwrap_or_default()).profile;
+    let close = "Now close the v-Drive: SmartSet + Hotkey 3 again (LEDs flash twice). The keyboard loads the files when it closes.";
+    match profile {
+        Some(p) if PROFILES.contains(&p) => format!("{close} It will be on profile {p}; SmartSet + a number key switches profile."),
+        _ => format!("{close} Profile 0 (the factory profile) is not programmable: press SmartSet + 1-9 to switch to the profile you edited."),
+    }
+}
 pub const CONNECT_HINT: &str = "Open the v-Drive on the keyboard: hold the SmartSet key (gear, top inner key of the right module) and tap Hotkey 3 (the inner-column key just left of Y). The indicator LEDs flash 4 times, then blink blue while it is open.";
 
 #[cfg(test)]
@@ -439,6 +448,8 @@ mod tests {
         assert!(fs::read_to_string(drive.join("layouts/layout1.txt")).unwrap().contains("[q]>[F13]\r\n"));
         assert_eq!(fs::read_to_string(drive.join(SETTINGS_REL)).unwrap(), "profile=2\r\nstatus=3\r\nlock=OFF\r\nmodel=Adv360\r\nkbd_fw_r=1.0.5\r\n");
         assert!(st.push(&drive).unwrap().contains("nothing written"));
+        assert!(apply_hint(&drive).contains("on profile 2"));
+        assert!(apply_hint(Path::new("/nonexistent")).contains("Profile 0"));
 
         let b = st.list_backups();
         let pre = b.iter().find(|n| n.ends_with("before-push")).unwrap();

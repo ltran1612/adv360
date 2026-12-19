@@ -267,7 +267,7 @@ fn call(st: &Store, name: &str, a: &Value) -> Result<Value> {
         "push" => {
             let d = drive_for(a)?;
             let r = st.push(&d)?;
-            let mut o = json!({"ok": true, "result": r, "next": store::APPLY_HINT});
+            let mut o = json!({"ok": true, "result": r, "next": store::apply_hint(&d)});
             if a.get("unmount").and_then(Value::as_bool).unwrap_or(true) {
                 o["unmount"] = json!(store::unmount(&d).unwrap_or_else(|e| format!("not unmounted ({e}); data is already synced")));
             }

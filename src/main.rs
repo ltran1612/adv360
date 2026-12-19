@@ -104,11 +104,12 @@ fn main() -> Result<()> {
         Cmd::Push { wait } => {
             let d = wait_drive(wait)?;
             println!("{}", st.push(&d)?);
+            let hint = store::apply_hint(&d);
             match store::unmount(&d) {
                 Ok(m) => println!("{m}"),
                 Err(e) => println!("not unmounted ({e}); data is synced"),
             }
-            println!("{}", store::APPLY_HINT);
+            println!("{hint}");
         }
         Cmd::Check { file } => {
             let text = String::from_utf8_lossy(&std::fs::read(&file)?).into_owned();
