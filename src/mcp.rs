@@ -39,7 +39,7 @@ fn opt_u(v: &Value, k: &str) -> Result<Option<u64>> {
 }
 fn profile(st: &Store, v: &Value) -> Result<u8> {
     match opt_u(v, "profile")? {
-        None => Ok(st.active_profile()),
+        None => Ok(st.active_profile().unwrap_or(1)),
         Some(p) if (1..=9).contains(&p) => Ok(p as u8),
         Some(_) => bail!("profile must be 1-9"),
     }
@@ -267,7 +267,7 @@ fn call(st: &Store, name: &str, a: &Value) -> Result<Value> {
         "push" => {
             let d = drive_for(a)?;
             let r = st.push(&d)?;
-            let mut o = json!({"ok": true, "result": r, "next": store::apply_hint(&d)});
+            let mut o = json!({"ok": true, "result": r.summary, "next": store::apply_hint(&d, &r.files)});
             if a.get("unmount").and_then(Value::as_bool).unwrap_or(true) {
                 o["unmount"] = json!(store::unmount(&d).unwrap_or_else(|e| format!("not unmounted ({e}); data is already synced")));
             }

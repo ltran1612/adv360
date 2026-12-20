@@ -34,6 +34,12 @@ the v-Drive — nothing has to be typed while the keyboard is in drive mode.
 Every pull and push leaves a timestamped snapshot in
 `~/.local/share/adv360/backups`.
 
+Pull first: the workspace only knows what is on the keyboard after a pull. The
+UI asks before a pull that would replace edits you have not pushed, and before
+a push from a workspace that was never pulled. A pull also copies the
+workspace to the backups folder whenever it holds something the keyboard does
+not.
+
 ## Build
 
 ```
@@ -64,14 +70,18 @@ In the UI: arrows (or the mouse) select a key, `Enter` remaps it, `P` pushes.
 | `m` / `T` | macro in macro syntax / macro that types text |
 | `M` | list, edit, delete the layer's macros |
 | `x` | reset key to factory action |
-| `u` | undo |
+| `u` | undo the last change to this profile (keys, LEDs, `A`) |
+| `E` | list invalid lines; delete or disable them |
 | `i` | indicator LEDs |
 | `A` | make this profile the active one |
-| `L` / `P` | pull / push |
+| `L` / `P` | pull / push (both cover all nine profiles) |
 | `v` | view the raw layout file |
 
 Amber keys are remapped, teal are tap-and-hold, `●` marks a key that triggers
-a macro.
+a macro. The line under the title shows which profile you are editing and
+whether it is the one the keyboard loads; a push that changes any other
+profile says so. Changes made by the MCP server while the UI is open are
+picked up automatically.
 
 ## MCP
 

@@ -57,10 +57,33 @@ enum Mode {
     Macros { idx: usize },
     Lighting { idx: usize },
     Raw { scroll: u16 },
+    /// Invalid lines of this profile, to delete or disable.
+    Problems { idx: usize },
     Help,
+    /// Ask before a pull or push that would replace work.
+    Confirm { op: Sync, body: String },
     Waiting { op: Sync, since: Instant },
     Message { title: String, body: String, good: bool },
 }
+
+/// Something `u` can put back.
+enum Change {
+    Layout(Layout),
+    Lighting(Lighting),
+    /// The previous settings.txt (undo of `A`).
+    Settings(String),
+}
+
+/// A line the keyboard would reject, and where it is.
+struct Bad {
+    layer: usize,
+    at: usize,
+    raw: String,
+    why: String,
+}
+
+const WELCOME: &str = "Welcome";
+const MAX_PROFILE: u8 = 9;
 
 struct App {
     store: Store,
@@ -71,7 +94,11 @@ struct App {
     sel: usize,
     mode: Mode,
     status: String,
-    undo: Vec<Layout>,
+    /// Undo history per profile (index = profile number), newest last.
+    undo: Vec<Vec<(String, Change)>>,
+    /// Layout and lighting files as last read or written, to notice edits
+    /// made by the MCP server or by hand while the UI is open.
+    seen: (String, String),
     drive: Option<PathBuf>,
     dirty: Option<usize>,
     polled: Instant,
@@ -90,28 +117,31 @@ const MACRO: Color = Color::Rgb(232, 130, 220);
 
 impl App {
     fn new(store: Store) -> Result<App> {
-        let profile = store.active_profile();
+        let profile = store.active_profile().unwrap_or(1);
         let mut a = App {
-            layout: store.layout(profile)?,
-            lighting: store.lighting(profile)?,
+            layout: Layout::default(),
+            lighting: Lighting::default(),
             store,
             profile,
             layer: 0,
             sel: keys::position("a").map_or(0, |p| p.index),
             mode: Mode::Normal,
             status: String::new(),
-            undo: Vec::new(),
+            undo: (0..=MAX_PROFILE).map(|_| Vec::new()).collect(),
+            seen: Default::default(),
             drive: None,
             dirty: None,
             polled: Instant::now() - Duration::from_secs(5),
             key_rects: Vec::new(),
             tab_rects: Vec::new(),
         };
+        a.load_profile(profile)?;
         if !a.store.has_pull() {
             a.mode = Mode::Message {
-                title: "Welcome".into(),
-                body: "The workspace is empty. Press L to pull the layouts from your keyboard first \
-                       (it waits for you to connect the v-Drive), or just start editing a blank layout."
+                title: WELCOME.into(),
+                body: "Nothing has been pulled from your keyboard yet, so this editor does not know what is on it.\n\n\
+                       Press L now to pull the layouts from the keyboard (it waits for you to open the v-Drive).\n\n\
+                       Any other key closes this message."
                     .into(),
                 good: true,
             };
@@ -123,31 +153,97 @@ impl App {
         &keys::positions()[self.sel]
     }
 
-    fn load_profile(&mut self, p: u8) {
+    /// Read profile `p` from the workspace. On failure nothing changes.
+    fn load_profile(&mut self, p: u8) -> Result<()> {
+        let (l, e) = (self.store.layout_text(p)?, self.store.led_text(p)?);
+        self.layout = Layout::parse(&l);
+        self.lighting = Lighting::parse(&e);
+        self.seen = (l, e);
         self.profile = p;
-        self.layout = self.store.layout(p).unwrap_or_default();
-        self.lighting = self.store.lighting(p).unwrap_or_default();
-        self.undo.clear();
+        Ok(())
     }
 
-    /// Apply an edit to the layout, save it, and report.
-    fn edit(&mut self, what: &str, f: impl FnOnce(&mut Layout) -> Result<()>) {
+    fn switch_profile(&mut self, p: u8) {
+        if let Err(e) = self.load_profile(p) {
+            self.status = format!("✗ profile {p} cannot be read ({e:#}); still on profile {}", self.profile);
+        }
+    }
+
+    /// Pick up changes made to this profile's files outside the UI.
+    fn reload_if_changed(&mut self) -> bool {
+        let (Ok(l), Ok(e)) = (self.store.layout_text(self.profile), self.store.led_text(self.profile)) else { return false };
+        if (&l, &e) == (&self.seen.0, &self.seen.1) {
+            return false;
+        }
+        self.layout = Layout::parse(&l);
+        self.lighting = Lighting::parse(&e);
+        self.seen = (l, e);
+        self.undo[self.profile as usize].clear();
+        self.status = format!("profile {} was changed outside this editor (MCP server or by hand) — reloaded", self.profile);
+        true
+    }
+
+    /// Apply an edit to the layout, save it, and report. False if it failed.
+    fn edit(&mut self, what: &str, f: impl FnOnce(&mut Layout) -> Result<()>) -> bool {
         let before = self.layout.clone();
-        match f(&mut self.layout).and_then(|()| self.store.save_layout(self.profile, &self.layout)) {
+        let r = f(&mut self.layout).and_then(|()| self.store.save_layout(self.profile, &self.layout));
+        self.polled = Instant::now() - Duration::from_secs(5);
+        match r {
             Ok(()) => {
+                self.seen.0 = self.layout.to_text();
                 if before != self.layout {
-                    self.undo.push(before);
+                    self.undo[self.profile as usize].push((what.to_string(), Change::Layout(before)));
                     self.status = format!("{what} — saved to workspace (P to push to the keyboard)");
                 } else {
                     self.status = "no change".into();
                 }
+                true
             }
             Err(e) => {
                 self.layout = before;
-                self.status = format!("✗ {e}");
+                self.status = format!("✗ {e:#}");
+                false
             }
         }
+    }
+
+    fn undo(&mut self) {
+        let Some((what, change)) = self.undo[self.profile as usize].pop() else {
+            self.status = format!("nothing to undo on profile {}", self.profile);
+            return;
+        };
+        let r = match change {
+            Change::Layout(l) => {
+                self.layout = l;
+                self.store.save_layout(self.profile, &self.layout).map(|()| self.seen.0 = self.layout.to_text())
+            }
+            Change::Lighting(l) => {
+                self.lighting = l;
+                self.store.save_lighting(self.profile, &self.lighting).map(|()| self.seen.1 = self.lighting.to_text())
+            }
+            Change::Settings(raw) => self.store.save_settings_raw(&raw),
+        };
+        self.status = match r {
+            Ok(()) => format!("undone: {what}"),
+            Err(e) => format!("✗ {e:#}"),
+        };
         self.polled = Instant::now() - Duration::from_secs(5);
+    }
+
+    fn bad_lines(&self) -> Vec<Bad> {
+        let mut out = Vec::new();
+        for (layer, lines) in self.layout.layers.iter().enumerate() {
+            for (at, l) in lines.iter().enumerate() {
+                match l {
+                    layout::Line::Invalid { raw, why } => out.push(Bad { layer, at, raw: raw.clone(), why: why.clone() }),
+                    l if !l.text().is_ascii() => {
+                        out.push(Bad { layer, at, raw: l.text(), why: "contains non-ASCII characters, which the keyboard cannot read".into() })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     fn poll(&mut self) {
@@ -155,6 +251,7 @@ impl App {
             return;
         }
         self.polled = Instant::now();
+        self.reload_if_changed();
         self.drive = store::find_vdrive();
         self.dirty = self.drive.as_ref().and_then(|d| self.store.diff(d).ok()).map(|d| d.iter().filter(|f| f.state != "only on keyboard").count());
         if let Mode::Waiting { op, .. } = self.mode {
@@ -167,28 +264,63 @@ impl App {
     }
 
     fn run_sync(&mut self, op: Sync, d: &PathBuf) {
+        let first_pull = !self.store.has_pull();
         let r = match op {
-            Sync::Pull => self.store.pull(d).map(|m| format!("{m}\n\nYou can disconnect the v-Drive now.")),
-            Sync::Push => self.store.push(d).map(|m| {
-                let hint = store::apply_hint(d);
+            Sync::Pull => self.store.pull(d).map(|m| format!("{m}\n\nYou can close the v-Drive now (SmartSet + Hotkey 3).")),
+            Sync::Push => self.store.push(d).map(|p| {
+                let hint = store::apply_hint(d, &p.files);
                 let u = store::unmount(d).unwrap_or_else(|e| format!("not unmounted ({e}); data is synced"));
-                format!("{m}\n{u}\n\n{hint}")
+                format!("{}\n{u}\n\n{hint}", p.summary)
             }),
         };
+        let mut r = r.map_err(|e| format!("{e:#}"));
         if op == Sync::Pull && r.is_ok() {
-            let p = self.store.active_profile();
-            self.load_profile(p);
+            self.undo.iter_mut().for_each(Vec::clear);
+            // Stay on the profile being edited; only the very first pull jumps
+            // to the one the keyboard is on.
+            let p = if first_pull { self.store.active_profile().unwrap_or(self.profile) } else { self.profile };
+            if let Err(e) = self.load_profile(p) {
+                r = Err(format!("pulled, but profile {p} cannot be read: {e:#}"));
+            }
         }
         self.polled = Instant::now() - Duration::from_secs(5);
         let title = if op == Sync::Pull { "Pull" } else { "Push" };
         self.mode = match r {
             Ok(body) => Mode::Message { title: format!("{title} done"), body, good: true },
-            Err(e) => Mode::Message { title: format!("{title} failed"), body: format!("{e:#}"), good: false },
+            Err(body) => Mode::Message { title: format!("{title} failed"), body, good: false },
         };
     }
 
-    fn start_sync(&mut self, op: Sync) {
+    /// Start a pull or push, asking first when it would replace work.
+    fn request_sync(&mut self, op: Sync) {
         self.drive = store::find_vdrive();
+        let warn = match op {
+            Sync::Push if !self.store.has_pull() => Some(
+                "Nothing has been pulled from the keyboard yet, so this workspace does not contain what the \
+                 keyboard has now. Pushing REPLACES every profile you edited here with only these edits; \
+                 remaps, macros and LED settings already on the keyboard for those profiles are dropped \
+                 (a copy goes to the backups folder).\n\nSafer: cancel, press L to pull, then edit.",
+            ),
+            Sync::Pull => {
+                let unpushed = match &self.drive {
+                    Some(d) => self.store.diff(d).map_or(true, |v| v.iter().any(|f| f.state != "only on keyboard")),
+                    None => self.store.has_files(),
+                };
+                unpushed.then_some(
+                    "Pull REPLACES the workspace copy of all nine profiles with what is on the keyboard. \
+                     Edits you have not pushed disappear from this editor and undo history is cleared \
+                     (a copy of the workspace goes to the backups folder).",
+                )
+            }
+            Sync::Push => None,
+        };
+        match warn {
+            Some(body) => self.mode = Mode::Confirm { op, body: body.into() },
+            None => self.start_sync(op),
+        }
+    }
+
+    fn start_sync(&mut self, op: Sync) {
         match self.drive.clone() {
             Some(d) => self.run_sync(op, &d),
             None => self.mode = Mode::Waiting { op, since: Instant::now() },
@@ -224,8 +356,10 @@ impl App {
     fn pick_items(what: &PickFor, query: &str, default: &str) -> Vec<(String, String)> {
         let q = query.to_ascii_lowercase();
         let mut v: Vec<(u8, String, String)> = Vec::new();
-        if matches!(what, PickFor::Remap) && (q.is_empty() || "default".contains(&q)) {
-            v.push((0, default.to_string(), "↺ factory default for this key".into()));
+        // The reset row leads an empty search; once something is typed it
+        // must not outrank the token of that name (typing `e` means the E key).
+        if matches!(what, PickFor::Remap) && (q.is_empty() || (q.len() >= 3 && "default".starts_with(&q))) {
+            v.push((if q.is_empty() { 0 } else { 2 }, default.to_string(), "↺ factory default for this key".into()));
         }
         for t in keys::tokens() {
             if matches!(t.cat, Cat::MacroOnly | Cat::PositionOnly) {
@@ -260,10 +394,54 @@ impl App {
         if ctrl && k.code == KeyCode::Char('c') {
             return true;
         }
+        // If the files changed under us, show that instead of acting on a
+        // screen that was out of date.
+        if self.reload_if_changed() && matches!(self.mode, Mode::Normal) {
+            return false;
+        }
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         match mode {
             Mode::Normal => return self.on_normal(k),
-            Mode::Help | Mode::Message { .. } => {}
+            Mode::Help => {}
+            Mode::Message { title, .. } => {
+                // The welcome text says "press L", so L must do it.
+                if title == WELCOME && k.code == KeyCode::Char('L') {
+                    return self.on_normal(k);
+                }
+            }
+            Mode::Confirm { op, .. } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.start_sync(op),
+                _ => self.status = "cancelled; nothing was changed".into(),
+            },
+            Mode::Problems { mut idx } => {
+                let bad = self.bad_lines();
+                match (k.code, bad.get(idx)) {
+                    (KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('E'), _) => return false,
+                    (KeyCode::Up | KeyCode::Char('k'), _) => idx = idx.saturating_sub(1),
+                    (KeyCode::Down | KeyCode::Char('j'), _) => idx += 1,
+                    (KeyCode::Char('d') | KeyCode::Delete, Some(b)) => {
+                        self.edit(&format!("deleted line `{}`", b.raw), |l| {
+                            l.layers[b.layer].remove(b.at);
+                            Ok(())
+                        });
+                    }
+                    (KeyCode::Char('s') | KeyCode::Char('*'), Some(b)) => {
+                        if b.raw.is_ascii() {
+                            self.edit(&format!("disabled line `{}`", b.raw), |l| {
+                                l.layers[b.layer][b.at] = layout::Line::Disabled(format!("*{}", b.raw));
+                                Ok(())
+                            });
+                        } else {
+                            self.status = "✗ a non-ASCII line blocks a push even when disabled; delete it with d".into();
+                        }
+                    }
+                    _ => {}
+                }
+                let left = self.bad_lines().len();
+                if left > 0 {
+                    self.mode = Mode::Problems { idx: idx.min(left - 1) };
+                }
+            }
             Mode::Waiting { op, since } => {
                 if k.code != KeyCode::Esc {
                     self.mode = Mode::Waiting { op, since };
@@ -300,7 +478,9 @@ impl App {
                         };
                         let (layer, pos) = (self.layer, self.pos().pos);
                         match what {
-                            PickFor::Remap => self.edit(&format!("[{pos}] → [{tok}]"), |l| l.set_remap(layer, pos, &tok)),
+                            PickFor::Remap => {
+                                self.edit(&format!("[{pos}] → [{tok}]"), |l| l.set_remap(layer, pos, &tok));
+                            }
                             PickFor::Tap => self.mode = Mode::Pick { what: PickFor::Hold { tap: tok }, query: String::new(), idx: 0 },
                             PickFor::Hold { tap } => {
                                 self.mode = Mode::Input { what: InputFor::HoldDelay { tap, hold: tok }, buf: "250".into() }
@@ -313,6 +493,8 @@ impl App {
                 self.mode = Mode::Pick { what, query, idx };
             }
             Mode::Input { what, mut buf } => match k.code {
+                KeyCode::Enter => self.submit_input(what, buf),
+                _ if self.clear_status() => {}
                 KeyCode::Esc => {}
                 KeyCode::Backspace => {
                     buf.pop();
@@ -323,7 +505,6 @@ impl App {
                     buf.push(c);
                     self.mode = Mode::Input { what, buf };
                 }
-                KeyCode::Enter => self.submit_input(what, buf),
                 _ => self.mode = Mode::Input { what, buf },
             },
             Mode::Macros { mut idx } => {
@@ -365,8 +546,9 @@ impl App {
                         let cur = led::FUNCTIONS.iter().position(|f| *f == self.lighting.ind[idx].function).unwrap_or(0);
                         let n = led::FUNCTIONS.len();
                         let next = if k.code == KeyCode::Left { (cur + n - 1) % n } else { (cur + 1) % n };
+                        let before = self.lighting.clone();
                         let _ = self.lighting.set(idx + 1, Some(led::FUNCTIONS[next]), None, None);
-                        self.save_lighting();
+                        self.save_lighting(before, &format!("indicator {} → {}", idx + 1, led::FUNCTIONS[next]));
                     }
                     KeyCode::Char('c') => {
                         let c = self.lighting.ind[idx].colors[self.layer];
@@ -381,10 +563,26 @@ impl App {
         false
     }
 
-    fn save_lighting(&mut self) {
+    /// Drop a stale error once the user types again. Always false, so it can
+    /// sit in a match guard ahead of the arms that handle the key.
+    fn clear_status(&mut self) -> bool {
+        self.status.clear();
+        false
+    }
+
+    fn save_lighting(&mut self, before: Lighting, what: &str) {
         self.status = match self.store.save_lighting(self.profile, &self.lighting) {
-            Ok(()) => "lighting saved to workspace (P to push)".into(),
-            Err(e) => format!("✗ {e}"),
+            Ok(()) => {
+                self.seen.1 = self.lighting.to_text();
+                if before != self.lighting {
+                    self.undo[self.profile as usize].push((what.to_string(), Change::Lighting(before)));
+                }
+                format!("{what} — saved to workspace (P to push)")
+            }
+            Err(e) => {
+                self.lighting = before;
+                format!("✗ {e:#}")
+            }
         };
         self.polled = Instant::now() - Duration::from_secs(5);
     }
@@ -397,13 +595,20 @@ impl App {
     fn submit_input(&mut self, what: InputFor, buf: String) {
         let (layer, pos) = (self.layer, self.pos().pos);
         match what {
-            InputFor::HoldDelay { tap, hold } => match buf.trim().parse::<u16>() {
-                Ok(d) => self.edit(&format!("[{pos}] tap {tap} / hold {hold}"), |l| l.set_tap_hold(layer, pos, &tap, &hold, d)),
-                Err(_) => {
-                    self.status = "delay must be a number 1-999".into();
+            // Whatever fails below, the dialog stays open with what was
+            // typed, so nothing has to be picked or typed again.
+            InputFor::HoldDelay { tap, hold } => {
+                let ok = match hold_delay(&buf) {
+                    Ok(d) => self.edit(&format!("[{pos}] tap {tap} / hold {hold}"), |l| l.set_tap_hold(layer, pos, &tap, &hold, d)),
+                    Err(e) => {
+                        self.status = format!("✗ {e}");
+                        false
+                    }
+                };
+                if !ok {
                     self.mode = Mode::Input { what: InputFor::HoldDelay { tap, hold }, buf };
                 }
-            },
+            }
             InputFor::MacroTrigger { text_mode } => match layout::build_macro(&buf, "{null}", None, None) {
                 Ok(m) => {
                     let existing = self.layout.macros(layer).find(|o| o.same_trigger(&m.co_triggers, &m.trigger)).map(|o| o.body());
@@ -420,7 +625,11 @@ impl App {
                 }
             },
             InputFor::MacroBody { trigger } => match layout::build_macro(&trigger, &buf, None, None) {
-                Ok(m) => self.edit(&format!("macro {trigger}"), |l| l.set_macro(layer, m)),
+                Ok(m) => {
+                    if !self.edit(&format!("macro {trigger}"), |l| l.set_macro(layer, m)) {
+                        self.mode = Mode::Input { what: InputFor::MacroBody { trigger }, buf };
+                    }
+                }
                 Err(e) => {
                     self.status = format!("✗ {e}");
                     self.mode = Mode::Input { what: InputFor::MacroBody { trigger }, buf };
@@ -429,7 +638,11 @@ impl App {
             InputFor::MacroText { trigger } => {
                 let r = layout::text_to_steps(&buf).and_then(|s| layout::build_macro(&trigger, &layout::steps_text(&s), None, None));
                 match r {
-                    Ok(m) => self.edit(&format!("macro {trigger}"), |l| l.set_macro(layer, m)),
+                    Ok(m) => {
+                        if !self.edit(&format!("macro {trigger}"), |l| l.set_macro(layer, m)) {
+                            self.mode = Mode::Input { what: InputFor::MacroText { trigger }, buf };
+                        }
+                    }
                     Err(e) => {
                         self.status = format!("✗ {e}");
                         self.mode = Mode::Input { what: InputFor::MacroText { trigger }, buf };
@@ -438,8 +651,9 @@ impl App {
             }
             InputFor::LedColor { ind } => match led::parse_color(&buf) {
                 Ok(c) => {
+                    let before = self.lighting.clone();
                     let _ = self.lighting.set(ind + 1, None, Some(c), Some(layer));
-                    self.save_lighting();
+                    self.save_lighting(before, &format!("indicator {} colour", ind + 1));
                     self.mode = Mode::Lighting { idx: ind };
                 }
                 Err(e) => {
@@ -461,8 +675,8 @@ impl App {
             KeyCode::Tab => self.layer = (self.layer + 1) % LAYER_COUNT,
             KeyCode::BackTab => self.layer = (self.layer + LAYER_COUNT - 1) % LAYER_COUNT,
             KeyCode::Char(c @ '1'..='5') => self.layer = c as usize - '1' as usize,
-            KeyCode::Char(']') => self.load_profile(self.profile % 9 + 1),
-            KeyCode::Char('[') => self.load_profile((self.profile + 7) % 9 + 1),
+            KeyCode::Char(']') => self.switch_profile(self.profile % MAX_PROFILE + 1),
+            KeyCode::Char('[') => self.switch_profile((self.profile + MAX_PROFILE - 2) % MAX_PROFILE + 1),
             KeyCode::Enter | KeyCode::Char('r') => {
                 if self.editable() {
                     self.mode = Mode::Pick { what: PickFor::Remap, query: String::new(), idx: 0 };
@@ -485,23 +699,27 @@ impl App {
             KeyCode::Char('i') => self.mode = Mode::Lighting { idx: 0 },
             KeyCode::Char('v') => self.mode = Mode::Raw { scroll: 0 },
             KeyCode::Char('?') | KeyCode::F(1) => self.mode = Mode::Help,
-            KeyCode::Char('u') => match self.undo.pop() {
-                Some(l) => {
-                    self.layout = l;
-                    self.status = match self.store.save_layout(self.profile, &self.layout) {
-                        Ok(()) => "undone".into(),
-                        Err(e) => format!("✗ {e}"),
-                    };
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('E') => {
+                if self.bad_lines().is_empty() {
+                    self.status = "no invalid lines in this profile".into();
+                } else {
+                    self.mode = Mode::Problems { idx: 0 };
                 }
-                None => self.status = "nothing to undo".into(),
-            },
-            KeyCode::Char('P') => self.start_sync(Sync::Push),
-            KeyCode::Char('L') => self.start_sync(Sync::Pull),
+            }
+            KeyCode::Char('P') => self.request_sync(Sync::Push),
+            KeyCode::Char('L') => self.request_sync(Sync::Pull),
             KeyCode::Char('A') => {
+                let before = self.store.settings().raw;
                 self.status = match self.store.set_active_profile(self.profile) {
-                    Ok(()) => format!("profile {} will be the active profile after the next push", self.profile),
+                    Ok(()) => {
+                        let what = format!("profile {} made the active profile", self.profile);
+                        self.undo[self.profile as usize].push((what, Change::Settings(before)));
+                        format!("profile {} will be the active profile after the next push (P)", self.profile)
+                    }
                     Err(e) => format!("✗ {e}"),
                 };
+                self.polled = Instant::now() - Duration::from_secs(5);
             }
             _ => {}
         }
@@ -526,6 +744,28 @@ impl App {
             }
         }
     }
+}
+
+fn hold_delay(buf: &str) -> Result<u16, &'static str> {
+    match buf.trim().parse::<u16>() {
+        Ok(d) if (1..=999).contains(&d) => Ok(d),
+        _ => Err("the delay must be a whole number from 1 to 999"),
+    }
+}
+
+/// First row to draw so that row `idx` is inside a window of `rows`.
+fn scroll_start(idx: usize, rows: usize) -> usize {
+    idx.saturating_sub(rows.saturating_sub(1))
+}
+
+/// The end of `s` that fits in `w` columns (the cursor is always at the end).
+fn tail(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w { s.to_string() } else { format!("…{}", s.chars().skip(n + 1 - w).collect::<String>()) }
+}
+
+fn clip(s: &str, w: usize) -> String {
+    if s.chars().count() <= w { s.to_string() } else { format!("{}…", s.chars().take(w.saturating_sub(1)).collect::<String>()) }
 }
 
 fn fit(s: &str, w: usize) -> String {
@@ -621,6 +861,9 @@ fn draw_side(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::styled("no macros on this layer (m to add)", Style::new().fg(DIM)));
     }
     let probs = app.layout.problems();
+    if !app.bad_lines().is_empty() {
+        lines.push(Line::styled("⚠ invalid lines block a push — press E to delete or disable them", Style::new().fg(Color::LightRed)));
+    }
     for p in probs.iter().take(4) {
         lines.push(Line::styled(format!("⚠ {p}"), Style::new().fg(Color::Yellow)));
     }
@@ -650,11 +893,13 @@ EDIT      Enter or r             remap the key: type to search, Enter to choose
           m                      macro on the action this key sends (macro syntax)
           T                      macro that types literal text
           M                      list / edit / delete this layer's macros
-          u                      undo
+          u                      undo the last change to this profile (keys, LEDs, A)
+          E                      invalid lines: delete or disable them
           i                      indicator LEDs
           A                      make this profile the keyboard's active profile
 
-SYNC      L                      pull: keyboard → workspace
+SYNC      L                      pull: keyboard → workspace, all profiles (asks first
+                                 if it would replace edits you have not pushed)
           P                      push: workspace → keyboard (backup, write, verify, unmount)
           Both wait for the v-Drive, so start them first, then connect the
           v-Drive on the keyboard (SmartSet + Hotkey 3, the key left of Y). The keyboard
@@ -679,12 +924,23 @@ fn draw(f: &mut Frame, app: &mut App) {
     let [head, kb, lower, foot] =
         Split::vertical([Constraint::Length(2), Constraint::Length(kb_h), Constraint::Min(6), Constraint::Length(2)]).areas(area);
 
-    // Header: title, profile, layer tabs.
-    let active = app.store.active_profile();
+    // Header: title and layer tabs, then the profile line.
     let mut spans = vec![
         Span::styled(" Advantage360 ", Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::raw(format!("  Profile {}{}   ", app.profile, if app.profile == active { " (active)" } else { "" })),
+        Span::raw("  "),
     ];
+    let n = app.profile;
+    let (about, warn) = match app.store.settings().profile {
+        Some(k) if k == n => ("the profile the keyboard loads".to_string(), false),
+        Some(0) => ("keyboard is on factory profile 0 — press A to use this one".to_string(), true),
+        Some(k) if k <= MAX_PROFILE => (format!("keyboard loads profile {k}, not this one — press A to switch it"), true),
+        _ => ("the keyboard's active profile is unknown until you pull (L)".to_string(), true),
+    };
+    let profile_line = Line::from(vec![
+        Span::styled(format!(" Profile {n}/{MAX_PROFILE}"), Style::new().add_modifier(Modifier::BOLD)),
+        Span::styled(" · [ ] switch · ", Style::new().fg(DIM)),
+        Span::styled(about, Style::new().fg(if warn { Color::Yellow } else { Color::Green })),
+    ]);
     app.tab_rects.clear();
     let mut x = head.x + spans.iter().map(|s| s.content.chars().count() as u16).sum::<u16>();
     for (i, t) in LAYER_TITLES.iter().enumerate() {
@@ -701,7 +957,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         spans.push(Span::styled(label, st));
         spans.push(Span::raw(" "));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), head);
+    f.render_widget(Paragraph::new(vec![Line::from(spans), profile_line]), head);
 
     draw_keyboard(f, app, kb);
     let [dl, dr] = Split::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(lower);
@@ -716,7 +972,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         (None, _) => Span::styled(format!("○ v-Drive off · keyboard {}", store::usb_state()), Style::new().fg(DIM)),
     };
     let second = if app.status.is_empty() {
-        Line::styled(" Enter remap · t tap/hold · m macro · T text macro · x reset · u undo · L pull · P push · ? help · q quit", Style::new().fg(DIM))
+        Line::styled(" Enter remap · t tap/hold · m macro · x reset · u undo · L pull · P push · ? help · q quit", Style::new().fg(DIM))
     } else {
         Line::styled(format!(" {}", app.status), Style::new().fg(if app.status.starts_with('✗') { Color::LightRed } else { Color::White }))
     };
@@ -732,6 +988,30 @@ fn draw(f: &mut Frame, app: &mut App) {
         Mode::Message { title, body, good } => {
             let r = popup(f, 84, 14, format!(" {title} — any key to close "), if *good { Color::Green } else { Color::LightRed });
             f.render_widget(Paragraph::new(body.as_str()).wrap(Wrap { trim: false }), r);
+        }
+        Mode::Confirm { op, body } => {
+            let what = if *op == Sync::Pull { "Pull from the keyboard?" } else { "Push to the keyboard?" };
+            let r = popup(f, 84, 13, format!(" {what} "), Color::Yellow);
+            let body = format!("{body}\n\ny  go ahead        any other key  cancel");
+            f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), r);
+        }
+        Mode::Problems { idx } => {
+            let bad = app.bad_lines();
+            let r = popup(f, 90, 20, format!(" Invalid lines · profile {} — d delete · s disable · Esc close ", app.profile), Color::LightRed);
+            let (w, rows) = (r.width as usize, (r.height as usize).saturating_sub(4));
+            let mut lines = vec![
+                Line::styled("The keyboard cannot read these lines, so a push is refused while they remain.", Style::new().fg(DIM)),
+                Line::raw(""),
+            ];
+            for (i, b) in bad.iter().enumerate().skip(scroll_start(*idx, rows)).take(rows) {
+                let st = if i == *idx { Style::new().fg(Color::Black).bg(BG_SEL) } else { Style::new() };
+                lines.push(Line::styled(clip(&format!(" {:<9} {}", LAYER_NAMES[b.layer], b.raw), w), st));
+            }
+            if let Some(b) = bad.get(*idx) {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(clip(&format!("why: {}", b.why), w), Style::new().fg(Color::Yellow)));
+            }
+            f.render_widget(Paragraph::new(lines), r);
         }
         Mode::Waiting { op, since } => {
             let what = if *op == Sync::Pull { "Pull: keyboard → workspace" } else { "Push: workspace → keyboard" };
@@ -757,7 +1037,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             let r = popup(f, 78, 22, title, ACCENT);
             let items = App::pick_items(what, query, p.defaults[app.layer]);
             let rows = r.height.saturating_sub(2) as usize;
-            let start = idx.saturating_sub(rows.saturating_sub(1));
+            let start = scroll_start(*idx, rows);
             let mut lines = vec![
                 Line::from(vec![Span::styled("search ▸ ", Style::new().fg(DIM)), Span::raw(query.clone()), Span::styled("▏", Style::new().fg(ACCENT))]),
                 Line::styled(format!("{} match(es) · ↑↓ move · Enter choose · Esc cancel", items.len()), Style::new().fg(DIM)),
@@ -773,7 +1053,10 @@ fn draw(f: &mut Frame, app: &mut App) {
                 InputFor::HoldDelay { tap, hold } => (
                     format!(" Hold delay for tap={tap} / hold={hold} "),
                     "Milliseconds a key must be held to count as a hold (1-999).".to_string(),
-                    String::new(),
+                    match hold_delay(buf) {
+                        Ok(d) => format!("✓ counts as a hold after {d} ms"),
+                        Err(e) => format!("✗ {e}"),
+                    },
                 ),
                 InputFor::MacroTrigger { .. } => (
                     " Macro trigger ".to_string(),
@@ -785,7 +1068,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 ),
                 InputFor::MacroBody { trigger } => (
                     format!(" Macro {trigger} > … "),
-                    "{key} tap · {-key} press · {+key} release · {d250} delay · {s5}{x2} speed/repeat first".to_string(),
+                    "{key} tap · {-key} press · {+key} release · {d250} delay · {s5}{x2} go first".to_string(),
                     match layout::parse_macro_body(buf) {
                         Ok((_, _, s)) => format!("✓ {} step(s)", s.len()),
                         Err(e) => format!("✗ {e}"),
@@ -808,27 +1091,44 @@ fn draw(f: &mut Frame, app: &mut App) {
                     },
                 ),
             };
+            // One row per item, so a long macro can never push the preview
+            // or the error off the popup: the input shows its tail (where the
+            // cursor is) and the other rows are clipped.
             let r = popup(f, 86, 9, title, ACCENT);
+            let w = r.width as usize;
             let pst = Style::new().fg(if preview.starts_with('✗') { Color::LightRed } else { Color::Green });
+            let last = if status.starts_with('✗') {
+                Line::styled(clip(&status, w), Style::new().fg(Color::LightRed))
+            } else {
+                Line::styled("Enter accept · Ctrl-U clear · Esc cancel", Style::new().fg(DIM))
+            };
             let lines = vec![
-                Line::styled(hint, Style::new().fg(DIM)),
+                Line::styled(clip(&hint, w), Style::new().fg(DIM)),
                 Line::raw(""),
-                Line::from(vec![Span::styled("▸ ", Style::new().fg(ACCENT)), Span::raw(buf.clone()), Span::styled("▏", Style::new().fg(ACCENT))]),
+                Line::from(vec![
+                    Span::styled("▸ ", Style::new().fg(ACCENT)),
+                    Span::raw(tail(buf, w.saturating_sub(3))),
+                    Span::styled("▏", Style::new().fg(ACCENT)),
+                ]),
+                Line::styled(format!("  {} character(s)", buf.chars().count()), Style::new().fg(DIM)),
+                Line::styled(clip(&preview, w), pst),
                 Line::raw(""),
-                Line::styled(preview, pst),
-                Line::styled(if status.starts_with('✗') { status.clone() } else { "Enter accept · Ctrl-U clear · Esc cancel".into() }, Style::new().fg(DIM)),
+                last,
             ];
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), r);
+            f.render_widget(Paragraph::new(lines), r);
         }
         Mode::Macros { idx } => {
             let ms = app.layer_macros();
             let r = popup(f, 90, 20, format!(" Macros on {} — Enter edit · n new · d delete · Esc close ", LAYER_TITLES[app.layer]), MACRO);
+            let (w, rows) = (r.width as usize, r.height as usize);
             let mut lines: Vec<Line> = ms
                 .iter()
                 .enumerate()
+                .skip(scroll_start(*idx, rows))
+                .take(rows)
                 .map(|(i, m)| {
                     let st = if i == *idx { Style::new().fg(Color::Black).bg(BG_SEL) } else { Style::new() };
-                    Line::styled(format!(" {} > {}", m.lhs(), m.body()), st)
+                    Line::styled(clip(&format!(" {} > {}", m.lhs(), m.body()), w), st)
                 })
                 .collect();
             if lines.is_empty() {
@@ -914,4 +1214,104 @@ pub fn snapshot(store: Store, width: u16, height: u16) -> Result<String> {
         out.push('\n');
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("adv360-tui-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        App::new(Store::open(Some(dir)).unwrap()).unwrap()
+    }
+
+    fn press(a: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn picker_prefers_the_typed_key() {
+        let first = |q: &str| App::pick_items(&PickFor::Remap, q, "caps")[0].1.clone();
+        assert!(first("").contains("factory default"));
+        for q in ["a", "e", "t", "u"] {
+            assert_eq!(App::pick_items(&PickFor::Remap, q, "caps")[0].0, q, "typing {q} must offer that key first");
+        }
+        assert!(App::pick_items(&PickFor::Remap, "def", "caps").iter().any(|(_, d)| d.contains("factory default")));
+    }
+
+    #[test]
+    fn welcome_l_starts_the_pull_and_sync_asks_before_replacing_work() {
+        let mut a = app("welcome");
+        assert!(matches!(a.mode, Mode::Message { .. }));
+        press(&mut a, "L");
+        assert!(matches!(a.mode, Mode::Waiting { op: Sync::Pull, .. }), "L on the welcome text pulls");
+        press(&mut a, "\x1b");
+
+        press(&mut a, "\ne\n");
+        assert_eq!(a.layout.binding(0, a.pos()), Binding::Remap { action: "e".into() });
+        press(&mut a, "L");
+        assert!(matches!(a.mode, Mode::Confirm { op: Sync::Pull, .. }), "unpushed edits: ask first");
+        press(&mut a, "n");
+        assert!(matches!(a.mode, Mode::Normal));
+        press(&mut a, "P");
+        assert!(matches!(a.mode, Mode::Confirm { op: Sync::Push, .. }), "never pulled: ask first");
+        press(&mut a, "y");
+        assert!(matches!(a.mode, Mode::Waiting { op: Sync::Push, .. }));
+    }
+
+    #[test]
+    fn undo_is_per_profile_and_covers_lighting() {
+        let mut a = app("undo");
+        press(&mut a, "x\ne\n");
+        let remapped = a.layout.clone();
+        let led = a.lighting.clone();
+        press(&mut a, "i\n\x1b");
+        assert_ne!(a.lighting, led);
+        press(&mut a, "][");
+        assert_eq!((a.profile, &a.layout), (1, &remapped), "switching profile keeps the edits");
+        press(&mut a, "u");
+        assert!(a.status.starts_with("undone: indicator 1"), "{}", a.status);
+        assert_eq!((&a.lighting, &a.layout), (&led, &remapped), "undo reverts the LED change, not the remap");
+        press(&mut a, "u");
+        assert_eq!(a.layout, Layout::default());
+        press(&mut a, "u");
+        assert!(a.status.starts_with("nothing to undo"));
+    }
+
+    #[test]
+    fn bad_hold_delay_keeps_the_dialog() {
+        let mut a = app("delay");
+        press(&mut a, "xtesc\nlctr\n");
+        assert!(matches!(a.mode, Mode::Input { what: InputFor::HoldDelay { .. }, .. }));
+        press(&mut a, "0\n");
+        assert!(matches!(&a.mode, Mode::Input { buf, .. } if buf == "2500"), "out of range: stay open");
+        assert!(a.status.starts_with('✗'));
+        a.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        press(&mut a, "\n");
+        assert_eq!(a.layout.binding(0, a.pos()), Binding::TapHold { tap: "esc".into(), hold: "lctr".into(), delay_ms: 250 });
+    }
+
+    #[test]
+    fn outside_edits_are_reloaded_and_invalid_lines_can_be_removed() {
+        let mut a = app("outside");
+        press(&mut a, "x");
+        std::fs::write(a.store.current().join("layouts/layout1.txt"), "<base>\r\n[caps]>[esc]\r\n[nope]>[a]\r\n{hk1}>{hypr}{a}\r\n").unwrap();
+        press(&mut a, "E");
+        assert!(a.status.contains("reloaded"), "{}", a.status);
+        assert_eq!(a.bad_lines().len(), 2);
+        press(&mut a, "E");
+        assert!(matches!(a.mode, Mode::Problems { .. }));
+        press(&mut a, "ds");
+        assert!(a.bad_lines().is_empty() && matches!(a.mode, Mode::Normal));
+        let text = a.store.layout_text(1).unwrap();
+        assert!(text.contains("[caps]>[esc]") && text.contains("*{hk1}>{hypr}{a}") && !text.contains("nope"), "{text}");
+    }
 }

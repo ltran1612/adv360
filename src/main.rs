@@ -103,8 +103,9 @@ fn main() -> Result<()> {
         }
         Cmd::Push { wait } => {
             let d = wait_drive(wait)?;
-            println!("{}", st.push(&d)?);
-            let hint = store::apply_hint(&d);
+            let pushed = st.push(&d)?;
+            println!("{}", pushed.summary);
+            let hint = store::apply_hint(&d, &pushed.files);
             match store::unmount(&d) {
                 Ok(m) => println!("{m}"),
                 Err(e) => println!("not unmounted ({e}); data is synced"),
@@ -128,7 +129,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Show { profile } => {
-            let p = profile.unwrap_or_else(|| st.active_profile());
+            let p = profile.or_else(|| st.active_profile()).unwrap_or(1);
             print!("{}", st.layout(p)?.to_text().replace("\r\n", "\n"));
         }
         Cmd::Snapshot { width, height } => print!("{}", tui::snapshot(st, width, height)?),

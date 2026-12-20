@@ -156,6 +156,32 @@ fn write_synced(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Replace a workspace file without ever leaving it empty or half-written:
+/// write a sibling temporary file, then rename it over the target.
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if let Err(e) = write_synced(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    if let Some(d) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Read a file, treating "not there" as `None` and any other failure as an error.
+fn read_opt(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 fn copy_tree(src: &Path, dst: &Path, skip_big: bool) -> Result<usize> {
     let mut n = 0;
     for e in fs::read_dir(src)?.flatten() {
@@ -177,6 +203,14 @@ pub struct FileDiff {
     pub file: String,
     /// "changed", "only in workspace", "only on keyboard"
     pub state: &'static str,
+}
+
+/// What a push wrote.
+#[derive(Clone, Debug)]
+pub struct Pushed {
+    /// Files written, relative to the v-Drive root (empty if nothing differed).
+    pub files: Vec<String>,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug)]
@@ -215,39 +249,54 @@ impl Store {
         self.current().join(SETTINGS_REL).exists()
     }
 
+    /// Does the workspace hold any file at all (pulled or edited)?
+    pub fn has_files(&self) -> bool {
+        self.tracked().iter().any(|rel| self.current().join(rel).exists())
+    }
+
+    fn text(&self, rel: &str) -> Result<String> {
+        Ok(read_opt(&self.current().join(rel))?.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default())
+    }
+
+    /// The profile's layout file as stored ("" if it does not exist yet).
     pub fn layout_text(&self, p: u8) -> Result<String> {
         Self::check_profile(p)?;
-        match fs::read(self.current().join(layout_rel(p))) {
-            Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e.into()),
-        }
+        self.text(&layout_rel(p))
     }
     pub fn layout(&self, p: u8) -> Result<Layout> {
         Ok(Layout::parse(&self.layout_text(p)?))
     }
     pub fn save_layout(&self, p: u8, l: &Layout) -> Result<()> {
         Self::check_profile(p)?;
-        write_synced(&self.current().join(layout_rel(p)), l.to_text().as_bytes())
+        write_atomic(&self.current().join(layout_rel(p)), l.to_text().as_bytes())
     }
 
-    pub fn lighting(&self, p: u8) -> Result<Lighting> {
+    /// The profile's lighting file as stored ("" if it does not exist yet).
+    pub fn led_text(&self, p: u8) -> Result<String> {
         Self::check_profile(p)?;
-        let t = fs::read(self.current().join(led_rel(p))).map(|b| String::from_utf8_lossy(&b).into_owned());
-        Ok(Lighting::parse(&t.unwrap_or_default()))
+        self.text(&led_rel(p))
+    }
+    pub fn lighting(&self, p: u8) -> Result<Lighting> {
+        Ok(Lighting::parse(&self.led_text(p)?))
     }
     pub fn save_lighting(&self, p: u8, l: &Lighting) -> Result<()> {
         Self::check_profile(p)?;
-        write_synced(&self.current().join(led_rel(p)), l.to_text().as_bytes())
+        write_atomic(&self.current().join(led_rel(p)), l.to_text().as_bytes())
     }
 
     pub fn settings(&self) -> Settings {
         parse_settings(&fs::read_to_string(self.current().join(SETTINGS_REL)).unwrap_or_default())
     }
 
-    /// Active profile recorded at the last pull (1 if unknown).
-    pub fn active_profile(&self) -> u8 {
-        self.settings().profile.filter(|p| PROFILES.contains(p)).unwrap_or(1)
+    /// The programmable profile (1-9) the keyboard loads, as recorded at the
+    /// last pull. `None` if nothing was pulled or it is on factory profile 0.
+    pub fn active_profile(&self) -> Option<u8> {
+        self.settings().profile.filter(|p| PROFILES.contains(p))
+    }
+
+    /// Put back a settings.txt saved earlier (undo of `set_active_profile`).
+    pub fn save_settings_raw(&self, raw: &str) -> Result<()> {
+        write_atomic(&self.current().join(SETTINGS_REL), raw.as_bytes())
     }
 
     pub fn set_active_profile(&self, p: u8) -> Result<()> {
@@ -256,7 +305,7 @@ impl Store {
             bail!("pull from the keyboard first, so its settings.txt can be edited rather than invented");
         }
         let raw = self.settings().raw;
-        write_synced(&self.current().join(SETTINGS_REL), settings_with(&raw, "profile", &p.to_string()).as_bytes())
+        self.save_settings_raw(&settings_with(&raw, "profile", &p.to_string()))
     }
 
     fn tracked(&self) -> Vec<String> {
@@ -272,25 +321,32 @@ impl Store {
         Ok(dst)
     }
 
-    /// Copy the keyboard's files into the workspace (after snapshotting them
-    /// and, if the workspace had diverged, the workspace too).
+    /// Copy the keyboard's files into the workspace. Snapshots the device
+    /// first and, if the workspace holds anything the keyboard does not,
+    /// keeps a copy of the workspace too. Everything is read before anything
+    /// is written, so a failing drive leaves the workspace untouched.
     pub fn pull(&self, drive: &Path) -> Result<String> {
+        let mut files = Vec::new();
+        for rel in self.tracked() {
+            let data = read_opt(&drive.join(&rel)).context("the workspace was not changed")?;
+            files.push((rel, data));
+        }
+        let n = files.iter().filter(|(_, d)| d.is_some()).count();
+        if n == 0 || !drive.join("layouts").is_dir() {
+            bail!("the v-Drive at {} went away or has no layout files; the workspace was not changed", drive.display());
+        }
         let snap = self.snapshot(drive, "pull")?;
         let mut note = String::new();
-        if self.has_pull() && !self.diff(drive)?.is_empty() {
+        if self.diff(drive)?.iter().any(|d| d.state != "only on keyboard") {
             let keep = self.backups().join(format!("{}-workspace-before-pull", stamp()));
             copy_tree(&self.current(), &keep, false)?;
             note = format!("; previous workspace kept at {}", keep.display());
         }
-        let mut n = 0;
-        for rel in self.tracked() {
-            let (src, dst) = (drive.join(&rel), self.current().join(&rel));
-            match fs::read(&src) {
-                Ok(b) => {
-                    write_synced(&dst, &b)?;
-                    n += 1;
-                }
-                Err(_) => {
+        for (rel, data) in files {
+            let dst = self.current().join(&rel);
+            match data {
+                Some(b) => write_atomic(&dst, &b)?,
+                None => {
                     let _ = fs::remove_file(&dst);
                 }
             }
@@ -315,21 +371,21 @@ impl Store {
 
     /// Write changed workspace files to the keyboard. Snapshots the device
     /// first, fsyncs, then reads every file back to verify it.
-    pub fn push(&self, drive: &Path) -> Result<String> {
+    pub fn push(&self, drive: &Path) -> Result<Pushed> {
         let todo: Vec<String> =
             self.diff(drive)?.into_iter().filter(|d| d.state != "only on keyboard").map(|d| d.file).collect();
         if todo.is_empty() {
-            return Ok("keyboard already matches the workspace; nothing written".into());
+            return Ok(Pushed { files: todo, summary: "keyboard already matches the workspace; nothing written".into() });
         }
         for rel in &todo {
             if rel.starts_with("layouts/") {
                 let text = String::from_utf8_lossy(&fs::read(self.current().join(rel))?).into_owned();
                 if !text.is_ascii() {
-                    bail!("{rel} contains non-ASCII characters; refusing to push");
+                    bail!("{rel} contains non-ASCII characters; delete those lines before pushing (in the TUI: press E)");
                 }
                 let bad: Vec<String> = Layout::parse(&text).problems().into_iter().filter(|p| p.contains("invalid line")).collect();
                 if !bad.is_empty() {
-                    bail!("{rel} has invalid lines; fix or disable them (prefix with *) before pushing:\n{}", bad.join("\n"));
+                    bail!("{rel} has invalid lines; delete or disable them (prefix with *) before pushing (in the TUI: press E):\n{}", bad.join("\n"));
                 }
             }
         }
@@ -344,12 +400,9 @@ impl Store {
         }
         // Flush the FAT itself before the user yanks the drive from the keyboard side.
         let _ = std::process::Command::new("sync").arg("-f").arg(drive).status();
-        Ok(format!(
-            "wrote and verified {}: {}. Backup of the previous device state: {}",
-            todo.len(),
-            todo.join(", "),
-            snap.display()
-        ))
+        let summary =
+            format!("wrote and verified {}: {}. Backup of the previous device state: {}", todo.len(), todo.join(", "), snap.display());
+        Ok(Pushed { files: todo, summary })
     }
 
     pub fn list_backups(&self) -> Vec<String> {
@@ -372,10 +425,15 @@ impl Store {
         }
         let keep = self.backups().join(format!("{}-workspace-before-restore", stamp()));
         copy_tree(&self.current(), &keep, false)?;
+        let mut files = Vec::new();
         for rel in self.tracked() {
-            match fs::read(src.join(&rel)) {
-                Ok(b) => write_synced(&self.current().join(&rel), &b)?,
-                Err(_) => {
+            let data = read_opt(&src.join(&rel))?;
+            files.push((rel, data));
+        }
+        for (rel, data) in files {
+            match data {
+                Some(b) => write_atomic(&self.current().join(&rel), &b)?,
+                None => {
                     let _ = fs::remove_file(self.current().join(&rel));
                 }
             }
@@ -402,15 +460,32 @@ pub fn unmount(drive: &Path) -> Result<String> {
     Ok(format!("unmounted {dev}"))
 }
 
-/// What to do after a push. Reads the profile the keyboard will load from
-/// the v-Drive itself, so call it before unmounting.
-pub fn apply_hint(drive: &Path) -> String {
+/// Profile number in a tracked file name such as `layouts/layout3.txt`.
+fn file_profile(rel: &str) -> Option<u8> {
+    let stem = rel.strip_suffix(".txt")?;
+    let p = stem.strip_prefix("layouts/layout").or_else(|| stem.strip_prefix("lighting/led"))?;
+    p.parse().ok()
+}
+
+/// What to do after a push of `pushed` files. Reads the profile the keyboard
+/// will load from the v-Drive itself, so call it before unmounting.
+pub fn apply_hint(drive: &Path, pushed: &[String]) -> String {
     let profile = parse_settings(&fs::read_to_string(drive.join(SETTINGS_REL)).unwrap_or_default()).profile;
     let close = "Now close the v-Drive: SmartSet + Hotkey 3 again (LEDs flash twice). The keyboard loads the files when it closes.";
-    match profile {
-        Some(p) if PROFILES.contains(&p) => format!("{close} It will be on profile {p}; SmartSet + a number key switches profile."),
-        _ => format!("{close} Profile 0 (the factory profile) is not programmable: press SmartSet + 1-9 to switch to the profile you edited."),
+    let Some(active) = profile.filter(|p| PROFILES.contains(p)) else {
+        return format!("{close} Profile 0 (the factory profile) is not programmable: press SmartSet + 1-9 to switch to the profile you edited.");
+    };
+    let mut others: Vec<u8> = pushed.iter().filter_map(|f| file_profile(f)).filter(|p| *p != active).collect();
+    others.sort();
+    others.dedup();
+    let mut out = format!("{close} It will be on profile {active}; SmartSet + a number key switches profile.");
+    if !others.is_empty() {
+        let list = others.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+        out += &format!(
+            "\n\nNote: this push changed profile {list}, which is NOT the one the keyboard loads. Press SmartSet + that number on the keyboard to use it."
+        );
     }
+    out
 }
 pub const CONNECT_HINT: &str = "Open the v-Drive on the keyboard: hold the SmartSet key (gear, top inner key of the right module) and tap Hotkey 3 (the inner-column key just left of Y). The indicator LEDs flash 4 times, then blink blue while it is open.";
 
@@ -443,18 +518,44 @@ mod tests {
         st.save_layout(1, &l).unwrap();
         st.set_active_profile(2).unwrap();
         assert_eq!(st.diff(&drive).unwrap().len(), 2);
-        let msg = st.push(&drive).unwrap();
-        assert!(msg.contains("verified 2"), "{msg}");
+        let pushed = st.push(&drive).unwrap();
+        assert!(pushed.summary.contains("verified 2"), "{}", pushed.summary);
+        assert_eq!(pushed.files, ["layouts/layout1.txt", SETTINGS_REL]);
+        let hint = apply_hint(&drive, &pushed.files);
+        assert!(hint.contains("on profile 2") && hint.contains("changed profile 1, which is NOT"), "{hint}");
         assert!(fs::read_to_string(drive.join("layouts/layout1.txt")).unwrap().contains("[q]>[F13]\r\n"));
         assert_eq!(fs::read_to_string(drive.join(SETTINGS_REL)).unwrap(), "profile=2\r\nstatus=3\r\nlock=OFF\r\nmodel=Adv360\r\nkbd_fw_r=1.0.5\r\n");
-        assert!(st.push(&drive).unwrap().contains("nothing written"));
-        assert!(apply_hint(&drive).contains("on profile 2"));
-        assert!(apply_hint(Path::new("/nonexistent")).contains("Profile 0"));
+        assert!(st.push(&drive).unwrap().summary.contains("nothing written"));
+        assert!(!apply_hint(&drive, &["layouts/layout2.txt".into()]).contains("NOT"));
+        assert!(apply_hint(Path::new("/nonexistent"), &[]).contains("Profile 0"));
 
         let b = st.list_backups();
         let pre = b.iter().find(|n| n.ends_with("before-push")).unwrap();
         st.restore(pre).unwrap();
         assert!(!st.layout_text(1).unwrap().contains("F13"));
+    }
+
+    #[test]
+    fn pull_never_loses_work() {
+        let drive = tmp("drive2");
+        fs::create_dir_all(drive.join("layouts")).unwrap();
+        fs::write(drive.join("layouts/layout1.txt"), "<base>\r\n").unwrap();
+        let st = Store::open(Some(tmp("home2"))).unwrap();
+        assert_eq!(st.active_profile(), None);
+
+        // Edits made before the first pull are kept in a backup.
+        let mut l = Layout::default();
+        l.set_remap(0, "q", "F13").unwrap();
+        st.save_layout(2, &l).unwrap();
+        assert!(!st.current().join("layouts/layout2.txt.tmp").exists());
+        let msg = st.pull(&drive).unwrap();
+        assert!(msg.contains("previous workspace kept"), "{msg}");
+        let kept = st.list_backups().into_iter().find(|n| n.ends_with("workspace-before-pull")).unwrap();
+        assert!(fs::read_to_string(st.backups().join(kept).join("layouts/layout2.txt")).unwrap().contains("F13"));
+
+        // A drive that vanished must not empty the workspace.
+        assert!(st.pull(Path::new("/nonexistent")).is_err());
+        assert!(st.current().join("layouts/layout1.txt").exists());
     }
 
     #[test]
